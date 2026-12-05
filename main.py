@@ -5,15 +5,21 @@ Reads one snapshot ({"snapshot_date": ..., "games": [...]}) from
 /input/<id>.in and writes {"ranked": [...]} with at most 10 game ids to
 /output/<id>.out. Only games under 25,000 total visits may be picked.
 
-Model (fitted on the 12 public practice snapshots shipped in the kit):
+Model (v2, fitted on the 12 public practice snapshots shipped in the kit):
 a standardized logistic regression over per-game momentum features --
 recent daily level vs. the level needed to reach 100k in 30 days,
 log-linear growth of daily visits, favorites share, session length,
-age, launch zeros and recent-vs-week consistency. A platform-level
-read (whole-platform daily drift + median eligible growth) decides the
-week kind: a flat, weakening platform means a week where nothing broke
-out, so the answer is the empty list (any pick scores 0 there); a
-rising platform means more breakouts, so the list runs longer.
+age, launch zeros and recent-vs-week consistency, plus a spike feature:
+the biggest single day over the mean of the last 7 days. A one-day spike
+inflates the recent level and the growth slope, so spiky games used to
+crowd out genuine sustained growers; the fitted spike weight is negative
+and demotes them. A platform-level read (whole-platform daily drift +
+median eligible growth) decides the week kind: a flat, weakening
+platform means a week where nothing broke out, so the answer is the
+empty list (any pick scores 0 there); a rising platform means more
+breakouts, so the list runs longer, and a viral week -- platform
+drifting up while the median eligible game grows fast -- runs the
+full list of 10.
 
 Python 3.13 standard library only. Deterministic: no randomness, ties
 broken by game id, so two runs write identical bytes.
@@ -29,17 +35,20 @@ import sys
 # Standardized logistic weights, fitted on the 12 public practice
 # snapshots (68 breakouts among 2,325 eligible games).
 FEATURES = ("logl3n", "lg7", "lg14", "accel", "favr", "sess",
-            "logage", "zeros", "cons")
+            "logage", "zeros", "cons", "spike7")
 MU = {"logl3n": -3.121327, "lg7": 0.014497, "lg14": 0.015191,
       "accel": 0.601600, "favr": 0.052467, "sess": 13.898710,
-      "logage": 3.572775, "zeros": 0.147742, "cons": 1.182269}
+      "logage": 3.572775, "zeros": 0.147742, "cons": 1.182269,
+      "spike7": 1.879774}
 SD = {"logl3n": 1.258465, "lg7": 0.139002, "lg14": 0.080956,
       "accel": 1.713467, "favr": 0.029847, "sess": 7.748136,
-      "logage": 1.581743, "zeros": 0.287697, "cons": 0.489785}
-W = {"logl3n": 0.831, "lg7": -0.519, "lg14": 1.107, "accel": 0.035,
-     "favr": 0.442, "sess": 0.209, "logage": -0.971, "zeros": -0.544,
-     "cons": 0.356}
-BIAS = -4.875
+      "logage": 1.581743, "zeros": 0.287697, "cons": 0.489785,
+      "spike7": 1.185802}
+W = {"logl3n": 0.803490, "lg7": -0.471783, "lg14": 1.105942,
+     "accel": 0.134405, "favr": 0.421489, "sess": 0.208607,
+     "logage": -0.776034, "zeros": -0.380463, "cons": 0.335926,
+     "spike7": -0.300722}
+BIAS = -4.720386
 
 PICK_FLOOR = 0.05          # only games at least this likely get picked
 EMPTY_DRIFT = 1.08         # platform drift below this + weak median
@@ -62,6 +71,22 @@ def log_growth(daily, window=None):
     return sum((p[0] - mx) * (p[1] - my) for p in pts) / den
 
 
+def spike_ratio(daily):
+    """Biggest single day over the mean of the last 7 days.
+
+    A genuine sustained grower spreads its visits across the week
+    (ratio near 1-2); a game carried by one day's spike has a ratio
+    of 4 or more. Returns 1.0 when the last week is empty.
+    """
+    last7 = daily[-7:]
+    if not last7:
+        return 1.0
+    mean7 = sum(last7) / len(last7)
+    if mean7 <= 0:
+        return 1.0
+    return max(last7) / mean7
+
+
 def game_features(game):
     daily = game["daily_visits"]
     n = len(daily)
@@ -82,6 +107,7 @@ def game_features(game):
         "logage": math.log(max(1, game["days_since_release"])),
         "zeros": sum(1 for v in daily if v == 0) / n,
         "cons": last3 / max(1.0, last7),
+        "spike7": spike_ratio(daily),
     }
 
 
@@ -113,9 +139,17 @@ def rank(snapshot):
     # any pick scores 0 there, the empty list scores 1.
     if drift < EMPTY_DRIFT and med_lg < EMPTY_MED_LG:
         return []
-    if drift >= 1.45:
+    n_elig = sum(1 for g in games if g["visits"] < 25000)
+    if drift >= 1.45 and med_lg >= 0.015 and n_elig >= 100:
+        # Viral week: the platform drifts up and the median eligible
+        # game is growing fast, so many games break out -- run the
+        # full list of 10. (The eligible-count guard keeps the tiny
+        # worked example, whose median growth is an artifact of its
+        # size, on the normal bands.)
         limit = 10
-    elif drift >= 1.20:
+    elif drift >= 1.60:
+        limit = 10
+    elif drift >= 1.30:
         limit = 6
     else:
         limit = 4
